@@ -7,6 +7,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Path, Query, Request,
 from fastapi.responses import JSONResponse
 
 from app import db, ledger
+from app.ratelimit import TenantRateLimiter
 from app.auth import READER, SUPPORT, WRITER, Principal, require_role
 from app.schemas import (REF_PATTERN, BulkRequest, ClientCreate, ReversalRequest, RowError,
                          parse_past_date, parse_past_month, usable_external_id, validate_row)
@@ -14,11 +15,13 @@ from app.schemas import (REF_PATTERN, BulkRequest, ClientCreate, ReversalRequest
 RefPath = Path(pattern=REF_PATTERN)
 
 
-def create_app(db_path: str, principals: dict, busy_timeout_ms: int = 5000) -> FastAPI:
+def create_app(db_path: str, principals: dict, busy_timeout_ms: int = 5000,
+               rate_limit_per_minute: int | None = 600) -> FastAPI:
     """Build an app bound to one SQLite file and one trusted credential map.
 
     `principals` maps sha256(api_key) hex digest -> Principal. Tests pass their own
     map and a temp DB file, so every test gets an isolated app.
+    `rate_limit_per_minute` is per firm (tenant); None disables it.
     """
     db.init_db(db_path)  # schema exists before any request is served
     app = FastAPI(
@@ -32,6 +35,7 @@ def create_app(db_path: str, principals: dict, busy_timeout_ms: int = 5000) -> F
     )
     app.state.db_path = db_path
     app.state.principals = principals
+    app.state.rate_limiter = TenantRateLimiter(rate_limit_per_minute) if rate_limit_per_minute else None
 
     def get_conn():
         conn = db.connect(db_path, busy_timeout_ms)

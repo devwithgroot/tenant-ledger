@@ -2,6 +2,7 @@
 
 LEDGER_DB_PATH     path to the SQLite file
 LEDGER_PRINCIPALS  JSON: {"<sha256 hex of an API key>": {"tenant_id": "...", "actor_id": "...", "role": "writer|reader|support"}}
+LEDGER_RATE_LIMIT_PER_MINUTE  optional, requests per firm per minute (default 600)
 
 Only key digests are configured, so raw API keys are never stored in env, source or git.
 Digest of a key: python -c "import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest())" <key>
@@ -52,4 +53,7 @@ def create_app_from_env(environ=None) -> FastAPI:
     raw = environ.get("LEDGER_PRINCIPALS")
     if not db_path or not raw:
         raise ConfigError("LEDGER_DB_PATH and LEDGER_PRINCIPALS are required")
-    return create_app(db_path, load_principals(raw))
+    rate = environ.get("LEDGER_RATE_LIMIT_PER_MINUTE", "600")
+    if not re.fullmatch(r"[1-9][0-9]{0,6}", rate):
+        raise ConfigError("LEDGER_RATE_LIMIT_PER_MINUTE must be a positive integer")
+    return create_app(db_path, load_principals(raw), rate_limit_per_minute=int(rate))
