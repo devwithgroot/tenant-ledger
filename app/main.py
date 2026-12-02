@@ -1,12 +1,15 @@
 """App factory and HTTP routes."""
 import sqlite3
+from collections import Counter
+from datetime import datetime, timezone
 
-from fastapi import Depends, FastAPI, HTTPException, Path, Request, Response
+from fastapi import Body, Depends, FastAPI, HTTPException, Path, Request, Response
 from fastapi.responses import JSONResponse
 
-from app import db
+from app import db, ledger
 from app.auth import READER, SUPPORT, WRITER, Principal, require_role
-from app.schemas import REF_PATTERN, ClientCreate
+from app.schemas import (REF_PATTERN, BulkRequest, ClientCreate, RowError, usable_external_id,
+                         validate_row)
 
 RefPath = Path(pattern=REF_PATTERN)
 
@@ -21,7 +24,11 @@ def create_app(db_path: str, principals: dict, busy_timeout_ms: int = 5000) -> F
     app = FastAPI(
         title="Tenant Ledger",
         version="0.1.0",
-        description="Send X-API-Key on every call except /health. Tenant and actor come from the key.",
+        description=(
+            "Send X-API-Key on every call except /health. Tenant and actor come from the key. "
+            "Amounts are decimal strings (\"100.25\"); responses use integer *_minor fields: "
+            "USD/EUR/GBP/INR have 2 decimals (100.25 -> 10025), JPY has 0."
+        ),
     )
     app.state.db_path = db_path
     app.state.principals = principals
@@ -79,4 +86,49 @@ def create_app(db_path: str, principals: dict, busy_timeout_ms: int = 5000) -> F
             raise HTTPException(status_code=404, detail="Client not found")
         return {"client_ref": row["client_ref"]}
 
+    @app.post("/transactions/bulk")
+    def bulk_ingest(
+        body: BulkRequest = Body(openapi_examples=BULK_EXAMPLE),
+        principal: Principal = Depends(require_role(WRITER)),
+        conn: sqlite3.Connection = Depends(get_conn),
+    ):
+        """Row-level results in input order. Each valid row commits on its own, so a
+        failed response may follow partial commits: retrying the same batch is safe."""
+        today = datetime.now(timezone.utc).date()
+        results = []
+        for index, raw in enumerate(body.transactions):
+            try:
+                row = validate_row(raw, today)  # validated before taking the write lock
+            except RowError as err:
+                result = {"status": "rejected", "code": err.code, "message": err.message}
+                result["external_id"] = usable_external_id(raw)
+            else:
+                result = {"external_id": row["external_id"], **ledger.record_event(conn, principal, row)}
+            results.append({"index": index, **result})
+
+        counts = Counter(r["status"] for r in results)
+        return {
+            "total": len(results),
+            "created": counts["created"],
+            "duplicates": counts["duplicate"],
+            "rejected": counts["rejected"],
+            "conflicts": counts["conflict"],
+            "results": results,
+        }
+
     return app
+
+
+BULK_EXAMPLE = {
+    "mixed": {
+        "summary": "Valid deposit, bad fee, transfer",
+        "value": {"transactions": [
+            {"external_id": "T-001", "client_ref": "C-001", "kind": "deposit",
+             "amount": "100.25", "currency": "USD", "effective_date": "2026-01-10"},
+            {"external_id": "T-002", "client_ref": "C-001", "kind": "fee",
+             "amount": "-1.00", "currency": "USD", "effective_date": "2026-01-10"},
+            {"external_id": "T-003", "client_ref": "C-001", "destination_client_ref": "C-002",
+             "kind": "transfer", "amount": "20.00", "currency": "USD", "effective_date": "2026-01-11"},
+        ]},
+    }
+}

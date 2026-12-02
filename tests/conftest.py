@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -15,8 +17,30 @@ KEYS = {
 PRINCIPALS = {key_digest(k): p for k, p in KEYS.items()}
 
 
+PAST = "2026-01-10"  # fixed past date; future dates are derived from UTC today in tests
+
+
 def h(key):
     return {"X-API-Key": key}
+
+
+def tx(external_id, client_ref="C-001", kind="deposit", amount="10.00", currency="USD",
+       effective_date=PAST, **extra):
+    return {"external_id": external_id, "client_ref": client_ref, "kind": kind, "amount": amount,
+            "currency": currency, "effective_date": effective_date, **extra}
+
+
+def bulk(client, rows, key="a-writer"):
+    return client.post("/transactions/bulk", json={"transactions": rows}, headers=h(key))
+
+
+def db_rows(db_path, sql, params=()):
+    """Direct DB check used to prove financial consequences, not just HTTP responses."""
+    conn = sqlite3.connect(db_path)
+    try:
+        return conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
 
 
 @pytest.fixture
