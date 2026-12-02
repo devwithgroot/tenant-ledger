@@ -84,6 +84,22 @@ def parse_past_date(value: str, today: date) -> date:
     return parsed
 
 
+MONTH_RE = re.compile(r"([0-9]{4})-([0-9]{2})")
+
+
+def parse_past_month(value: str, today: date) -> tuple[date, date]:
+    """'2026-01' -> (2026-01-01, 2026-01-31). Rejects bad format, month 13, future months."""
+    match = MONTH_RE.fullmatch(value)
+    if not match or not 1 <= int(match.group(2)) <= 12 or int(match.group(1)) < 1:
+        raise RowError("invalid_month", "Month must be YYYY-MM")
+    year, month = int(match.group(1)), int(match.group(2))
+    first_day = date(year, month, 1)
+    if first_day > today.replace(day=1):
+        raise RowError("invalid_month", "Month cannot be in the future")
+    next_first = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
+    return first_day, date.fromordinal(next_first.toordinal() - 1)
+
+
 # Which error code a structural (Pydantic) failure on a given field maps to.
 FIELD_CODES = {"amount": "invalid_amount", "currency": "invalid_currency", "effective_date": "invalid_date"}
 

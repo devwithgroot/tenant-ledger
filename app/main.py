@@ -9,7 +9,7 @@ from fastapi.responses import JSONResponse
 from app import db, ledger
 from app.auth import READER, SUPPORT, WRITER, Principal, require_role
 from app.schemas import (REF_PATTERN, BulkRequest, ClientCreate, ReversalRequest, RowError,
-                         parse_past_date, usable_external_id, validate_row)
+                         parse_past_date, parse_past_month, usable_external_id, validate_row)
 
 RefPath = Path(pattern=REF_PATTERN)
 
@@ -123,6 +123,23 @@ def create_app(db_path: str, principals: dict, busy_timeout_ms: int = 5000) -> F
         require_client(conn, principal, client_ref)
         items = ledger.history(conn, principal.tenant_id, client_ref, limit, offset)
         return {"client_ref": client_ref, "limit": limit, "offset": offset, "items": items}
+
+    @app.get("/clients/{client_ref}/summary")
+    def get_monthly_summary(
+        client_ref: str = RefPath,
+        month: str = Query(description="YYYY-MM; current month allowed (partial), future rejected"),
+        principal: Principal = Depends(require_role(WRITER, READER)),
+        conn: sqlite3.Connection = Depends(get_conn),
+    ):
+        """Per-currency inflow/outflow/fee/net change by effective date, adjusted for reversals."""
+        try:
+            first_day, last_day = parse_past_month(month, datetime.now(timezone.utc).date())
+        except RowError as err:
+            raise HTTPException(status_code=422, detail=err.message) from None
+        require_client(conn, principal, client_ref)
+        summary = ledger.monthly_summary(conn, principal.tenant_id, client_ref,
+                                         first_day.isoformat(), last_day.isoformat())
+        return {"client_ref": client_ref, "month": month, "summary": summary}
 
     @app.post("/transactions/bulk")
     def bulk_ingest(

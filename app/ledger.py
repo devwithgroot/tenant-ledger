@@ -117,17 +117,22 @@ def reverse_event(conn, principal: Principal, event_id: str, external_id: str,
 EVENT_COLUMNS = """id, external_id, kind, currency, effective_date, recorded_at, actor_id,
     client_ref, destination_client_ref, reversal_of, reversal_reason"""
 REVERSAL_SIGN = "(CASE WHEN reversal_of IS NULL THEN 1 ELSE -1 END)"
+# bucket is used by the monthly summary: deposit/incoming transfer = inflow,
+# withdrawal/outgoing transfer = outflow, fee = fee.
 POSTINGS_SQL = f"""
     SELECT {EVENT_COLUMNS},
-           (CASE WHEN kind = 'deposit' THEN amount_minor ELSE -amount_minor END) * {REVERSAL_SIGN} AS delta_minor
+           (CASE WHEN kind = 'deposit' THEN amount_minor ELSE -amount_minor END) * {REVERSAL_SIGN} AS delta_minor,
+           (CASE kind WHEN 'deposit' THEN 'inflow' WHEN 'fee' THEN 'fee' ELSE 'outflow' END) AS bucket
     FROM ledger_events
-    WHERE tenant_id = :tenant AND client_ref = :client AND effective_date <= :as_of
+    WHERE tenant_id = :tenant AND client_ref = :client
+      AND effective_date >= :from_date AND effective_date <= :to_date
     UNION ALL
-    SELECT {EVENT_COLUMNS}, amount_minor * {REVERSAL_SIGN} AS delta_minor
+    SELECT {EVENT_COLUMNS}, amount_minor * {REVERSAL_SIGN} AS delta_minor, 'inflow' AS bucket
     FROM ledger_events
-    WHERE tenant_id = :tenant AND destination_client_ref = :client AND effective_date <= :as_of
+    WHERE tenant_id = :tenant AND destination_client_ref = :client
+      AND effective_date >= :from_date AND effective_date <= :to_date
 """
-NO_DATE_LIMIT = "9999-12-31"
+MIN_DATE, MAX_DATE = "0000-01-01", "9999-12-31"
 
 
 def balances(conn, tenant_id: str, client_ref: str, as_of: str) -> list[dict]:
@@ -136,14 +141,33 @@ def balances(conn, tenant_id: str, client_ref: str, as_of: str) -> list[dict]:
     rows = conn.execute(
         f"SELECT currency, SUM(delta_minor) AS balance_minor FROM ({POSTINGS_SQL}) "
         "GROUP BY currency ORDER BY currency",
-        {"tenant": tenant_id, "client": client_ref, "as_of": as_of},
+        {"tenant": tenant_id, "client": client_ref, "from_date": MIN_DATE, "to_date": as_of},
     ).fetchall()
     return [{"currency": r["currency"], "balance_minor": r["balance_minor"]} for r in rows]
 
 
 def history(conn, tenant_id: str, client_ref: str, limit: int, offset: int) -> list[dict]:
     rows = conn.execute(
-        f"SELECT * FROM ({POSTINGS_SQL}) ORDER BY effective_date DESC, id DESC LIMIT :limit OFFSET :offset",
-        {"tenant": tenant_id, "client": client_ref, "as_of": NO_DATE_LIMIT, "limit": limit, "offset": offset},
+        f"SELECT {EVENT_COLUMNS}, delta_minor FROM ({POSTINGS_SQL}) "
+        "ORDER BY effective_date DESC, id DESC LIMIT :limit OFFSET :offset",
+        {"tenant": tenant_id, "client": client_ref, "from_date": MIN_DATE, "to_date": MAX_DATE,
+         "limit": limit, "offset": offset},
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def monthly_summary(conn, tenant_id: str, client_ref: str, first_day: str, last_day: str) -> list[dict]:
+    """Correction-adjusted activity per currency, aggregated in SQL on the indexed date range
+    (no strftime on the column, no loading the ledger into Python). A reversal reduces the
+    bucket of the event it reverses, so a later-month reversal can make a bucket negative.
+    net_change = inflow - outflow - fee = sum of signed deltas."""
+    rows = conn.execute(
+        f"""SELECT currency,
+               SUM(CASE WHEN bucket = 'inflow'  THEN  delta_minor ELSE 0 END) AS inflow_minor,
+               SUM(CASE WHEN bucket = 'outflow' THEN -delta_minor ELSE 0 END) AS outflow_minor,
+               SUM(CASE WHEN bucket = 'fee'     THEN -delta_minor ELSE 0 END) AS fee_minor,
+               SUM(delta_minor) AS net_change_minor
+            FROM ({POSTINGS_SQL}) GROUP BY currency ORDER BY currency""",
+        {"tenant": tenant_id, "client": client_ref, "from_date": first_day, "to_date": last_day},
     ).fetchall()
     return [dict(r) for r in rows]
