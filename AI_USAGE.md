@@ -21,7 +21,7 @@
 ## Bug found by the external acceptance suite (real, fixed)
 - Against the running server, 2 of 7 acceptance tests failed: concurrent HTTP requests got 500 (`sqlite3.ProgrammingError`: FastAPI opened, used and closed a request's connection on different worker threads). In-process TestClient tests had not caught it. Ledger data stayed consistent (per-row transactions), but clients could get a 500 for a committed write.
 - Fix: `check_same_thread=False` in `db.connect` (one connection per request, never used concurrently). A regression test was written first and confirmed failing before the fix.
-- TODO (candidate, before submitting): record what you personally read/checked/changed and why. Do not leave this line in place.
+- Supplied an external verification pack, an adversarial scenario list and a 100k-row dataset; reviewed Claude's dataset report against the dataset and caught three reporting errors (10 uncounted replacement posts, 20 uncounted reader 403s, a wrong concurrency ledger-effect description), and flagged that NaN-token bodies return 200 with row-level rejection rather than 422, and that persisted rows needed a direct database count.
 
 ## Things the AI caught or changed itself (not candidate corrections)
 - Used `[0-9]` instead of `\d` in amount/date regexes (Python's `\d` also matches non-ASCII digits).
