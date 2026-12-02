@@ -1,5 +1,6 @@
 """The database itself rejects bad data, even if application code were bypassed."""
 import sqlite3
+import threading
 
 import pytest
 
@@ -41,6 +42,37 @@ def test_unique_external_id_per_tenant(seeded, db_path):
     with pytest.raises(sqlite3.IntegrityError):
         raw_insert(db_path, id="E-2")
     raw_insert(db_path, tenant="tenant-b", id="E-2")  # same external id, other tenant: fine
+
+
+def test_connection_can_move_between_threads(db_path):
+    """Regression: FastAPI may open a yield-dependency's connection, run the endpoint and close
+    the connection on different worker threads. Found by the external acceptance suite (500s
+    under concurrent HTTP requests). One request still uses its connection one step at a time."""
+    db.init_db(db_path)
+    conn = db.connect(db_path)
+    errors = []
+
+    def use_then_close():
+        try:
+            conn.execute("SELECT COUNT(*) FROM clients").fetchone()
+            conn.close()
+        except Exception as exc:  # pragma: no cover - only on regression
+            errors.append(exc)
+
+    worker = threading.Thread(target=use_then_close)
+    worker.start()
+    worker.join(timeout=10)
+    assert errors == []
+
+
+def test_every_connection_enforces_foreign_keys(db_path):
+    db.init_db(db_path)
+    conn = db.connect(db_path)
+    try:
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    finally:
+        conn.close()
 
 
 @pytest.mark.parametrize("sql", ["UPDATE ledger_events SET amount_minor = 1", "DELETE FROM ledger_events"])

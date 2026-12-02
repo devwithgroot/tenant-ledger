@@ -67,7 +67,11 @@ BEGIN SELECT RAISE(ABORT, 'ledger_events is append-only'); END;
 
 def connect(db_path: str, busy_timeout_ms: int = 5000) -> sqlite3.Connection:
     # isolation_level=None: Python never opens transactions implicitly; we do it explicitly.
-    conn = sqlite3.connect(db_path, isolation_level=None, timeout=busy_timeout_ms / 1000)
+    # check_same_thread=False: FastAPI may open, use and close one request's connection on
+    # different worker threads. Safe because a connection is never shared between requests
+    # and one request uses it one step at a time (never concurrently).
+    conn = sqlite3.connect(db_path, isolation_level=None, timeout=busy_timeout_ms / 1000,
+                           check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)}")
