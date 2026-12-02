@@ -60,3 +60,42 @@ def record_event(conn, principal: Principal, row: dict) -> dict:
             return {"status": "rejected", "code": "client_not_found", "message": "Client not found"}
 
         return {"status": "created", "id": insert_event(conn, principal, row)}
+
+
+# Signed postings for one client, derived from immutable events (never a stored balance).
+# Branch 1: events where the client is the primary party (deposit +, everything else -).
+# Branch 2: incoming transfer legs (+). A reversal flips the sign of both branches.
+# Each branch filters on tenant/client/date separately so the two indexes can be used.
+EVENT_COLUMNS = """id, external_id, kind, currency, effective_date, recorded_at, actor_id,
+    client_ref, destination_client_ref, reversal_of, reversal_reason"""
+REVERSAL_SIGN = "(CASE WHEN reversal_of IS NULL THEN 1 ELSE -1 END)"
+POSTINGS_SQL = f"""
+    SELECT {EVENT_COLUMNS},
+           (CASE WHEN kind = 'deposit' THEN amount_minor ELSE -amount_minor END) * {REVERSAL_SIGN} AS delta_minor
+    FROM ledger_events
+    WHERE tenant_id = :tenant AND client_ref = :client AND effective_date <= :as_of
+    UNION ALL
+    SELECT {EVENT_COLUMNS}, amount_minor * {REVERSAL_SIGN} AS delta_minor
+    FROM ledger_events
+    WHERE tenant_id = :tenant AND destination_client_ref = :client AND effective_date <= :as_of
+"""
+NO_DATE_LIMIT = "9999-12-31"
+
+
+def balances(conn, tenant_id: str, client_ref: str, as_of: str) -> list[dict]:
+    """Per-currency sums through as_of (inclusive). One statement = one consistent snapshot.
+    SUM over integers raises on 64-bit overflow instead of silently going to float."""
+    rows = conn.execute(
+        f"SELECT currency, SUM(delta_minor) AS balance_minor FROM ({POSTINGS_SQL}) "
+        "GROUP BY currency ORDER BY currency",
+        {"tenant": tenant_id, "client": client_ref, "as_of": as_of},
+    ).fetchall()
+    return [{"currency": r["currency"], "balance_minor": r["balance_minor"]} for r in rows]
+
+
+def history(conn, tenant_id: str, client_ref: str, limit: int, offset: int) -> list[dict]:
+    rows = conn.execute(
+        f"SELECT * FROM ({POSTINGS_SQL}) ORDER BY effective_date DESC, id DESC LIMIT :limit OFFSET :offset",
+        {"tenant": tenant_id, "client": client_ref, "as_of": NO_DATE_LIMIT, "limit": limit, "offset": offset},
+    ).fetchall()
+    return [dict(r) for r in rows]

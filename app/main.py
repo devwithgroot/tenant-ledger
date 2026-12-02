@@ -3,13 +3,13 @@ import sqlite3
 from collections import Counter
 from datetime import datetime, timezone
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Path, Request, Response
+from fastapi import Body, Depends, FastAPI, HTTPException, Path, Query, Request, Response
 from fastapi.responses import JSONResponse
 
 from app import db, ledger
 from app.auth import READER, SUPPORT, WRITER, Principal, require_role
-from app.schemas import (REF_PATTERN, BulkRequest, ClientCreate, RowError, usable_external_id,
-                         validate_row)
+from app.schemas import (REF_PATTERN, BulkRequest, ClientCreate, RowError, parse_past_date,
+                         usable_external_id, validate_row)
 
 RefPath = Path(pattern=REF_PATTERN)
 
@@ -85,6 +85,44 @@ def create_app(db_path: str, principals: dict, busy_timeout_ms: int = 5000) -> F
         if row is None:
             raise HTTPException(status_code=404, detail="Client not found")
         return {"client_ref": row["client_ref"]}
+
+    def require_client(conn, principal: Principal, client_ref: str) -> None:
+        if not ledger.client_exists(conn, principal.tenant_id, client_ref):
+            raise HTTPException(status_code=404, detail="Client not found")
+
+    @app.get("/clients/{client_ref}/balance")
+    def get_balance(
+        client_ref: str = RefPath,
+        as_of: str | None = Query(default=None, description="YYYY-MM-DD, inclusive; default today (UTC)"),
+        principal: Principal = Depends(require_role(WRITER, READER)),
+        conn: sqlite3.Connection = Depends(get_conn),
+    ):
+        """Effective-date view using every event recorded so far (late entries included)."""
+        today = datetime.now(timezone.utc).date()
+        try:
+            as_of_date = parse_past_date(as_of, today) if as_of is not None else today
+        except RowError as err:
+            raise HTTPException(status_code=422, detail=err.message) from None
+        require_client(conn, principal, client_ref)
+        return {
+            "client_ref": client_ref,
+            "as_of": as_of_date.isoformat(),
+            "balances": ledger.balances(conn, principal.tenant_id, client_ref, as_of_date.isoformat()),
+        }
+
+    @app.get("/clients/{client_ref}/transactions")
+    def get_history(
+        client_ref: str = RefPath,
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        principal: Principal = Depends(require_role(WRITER, READER)),
+        conn: sqlite3.Connection = Depends(get_conn),
+    ):
+        """Newest effective date first. delta_minor is the signed effect on this client.
+        Offset paging is simple, not a stable snapshot across concurrent writes."""
+        require_client(conn, principal, client_ref)
+        items = ledger.history(conn, principal.tenant_id, client_ref, limit, offset)
+        return {"client_ref": client_ref, "limit": limit, "offset": offset, "items": items}
 
     @app.post("/transactions/bulk")
     def bulk_ingest(
