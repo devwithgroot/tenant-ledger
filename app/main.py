@@ -8,8 +8,8 @@ from fastapi.responses import JSONResponse
 
 from app import db, ledger
 from app.auth import READER, SUPPORT, WRITER, Principal, require_role
-from app.schemas import (REF_PATTERN, BulkRequest, ClientCreate, RowError, parse_past_date,
-                         usable_external_id, validate_row)
+from app.schemas import (REF_PATTERN, BulkRequest, ClientCreate, ReversalRequest, RowError,
+                         parse_past_date, usable_external_id, validate_row)
 
 RefPath = Path(pattern=REF_PATTERN)
 
@@ -154,8 +154,38 @@ def create_app(db_path: str, principals: dict, busy_timeout_ms: int = 5000) -> F
             "results": results,
         }
 
+    @app.post("/transactions/{event_id}/reverse", status_code=201)
+    def reverse(
+        response: Response,
+        event_id: str = Path(max_length=64),
+        body: ReversalRequest = Body(openapi_examples=REVERSAL_EXAMPLE),
+        principal: Principal = Depends(require_role(WRITER)),
+        conn: sqlite3.Connection = Depends(get_conn),
+    ):
+        """Append-only correction: 201 created, 200 identical retry, 404 unknown, 409 conflict.
+        To fix a wrong entry: reverse it, then submit a new event with a new external_id."""
+        try:
+            effective = parse_past_date(body.effective_date, datetime.now(timezone.utc).date())
+            result = ledger.reverse_event(conn, principal, event_id, body.external_id,
+                                          effective.isoformat(), body.reason)
+        except RowError as err:
+            raise HTTPException(status_code=422, detail=err.message) from None
+        except ledger.LedgerError as err:
+            raise HTTPException(status_code=err.status_code, detail=err.message) from None
+        if result["status"] == "duplicate":
+            response.status_code = 200
+        return result
+
     return app
 
+
+REVERSAL_EXAMPLE = {
+    "reverse": {
+        "summary": "Reverse an event",
+        "value": {"external_id": "REV-001", "effective_date": "2026-01-12",
+                  "reason": "Custodian reported incorrect amount"},
+    }
+}
 
 BULK_EXAMPLE = {
     "mixed": {

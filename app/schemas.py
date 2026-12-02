@@ -39,6 +39,13 @@ class TransactionInput(StrictModel):
     effective_date: str
 
 
+class ReversalRequest(StrictModel):
+    """Only these fields. Amount, kind, clients and actor always come from the original/server."""
+    external_id: Ref
+    effective_date: str
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+
+
 class RowError(Exception):
     def __init__(self, code: str, message: str):
         super().__init__(message)

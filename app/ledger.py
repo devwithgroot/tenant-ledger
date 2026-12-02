@@ -62,6 +62,54 @@ def record_event(conn, principal: Principal, row: dict) -> dict:
         return {"status": "created", "id": insert_event(conn, principal, row)}
 
 
+class LedgerError(Exception):
+    def __init__(self, status_code: int, message: str):
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+
+
+def reverse_event(conn, principal: Principal, event_id: str, external_id: str,
+                  effective_date: str, reason: str) -> dict:
+    """Append an exact inverse of an event. All checks + insert in one write transaction."""
+    with db.write_transaction(conn):
+        original = conn.execute(
+            "SELECT * FROM ledger_events WHERE tenant_id = ? AND id = ?", (principal.tenant_id, event_id)
+        ).fetchone()
+        if original is None:  # also the answer for another tenant's event id
+            raise LedgerError(404, "Event not found")
+
+        candidate = {
+            "external_id": external_id,
+            "client_ref": original["client_ref"],
+            "destination_client_ref": original["destination_client_ref"],
+            "kind": original["kind"],
+            "amount_minor": original["amount_minor"],
+            "currency": original["currency"],
+            "effective_date": effective_date,
+            "reversal_of": event_id,
+            "reversal_reason": reason,
+        }
+        # Idempotency first, so an identical retry still succeeds after the original is reversed.
+        existing = find_by_external_id(conn, principal.tenant_id, external_id)
+        if existing is not None:
+            if same_event(existing, candidate):
+                return {"status": "duplicate", "id": existing["id"], "reversal_of": event_id}
+            raise LedgerError(409, "external_id already used for a different event")
+
+        if original["reversal_of"] is not None:
+            raise LedgerError(409, "A reversal cannot be reversed")
+        if effective_date < original["effective_date"]:  # ISO dates compare correctly as text
+            raise LedgerError(422, "Reversal date cannot be before the original effective date")
+        already = conn.execute(
+            "SELECT 1 FROM ledger_events WHERE tenant_id = ? AND reversal_of = ?", (principal.tenant_id, event_id)
+        ).fetchone()
+        if already is not None:
+            raise LedgerError(409, "Event is already reversed")
+
+        return {"status": "created", "id": insert_event(conn, principal, candidate), "reversal_of": event_id}
+
+
 # Signed postings for one client, derived from immutable events (never a stored balance).
 # Branch 1: events where the client is the primary party (deposit +, everything else -).
 # Branch 2: incoming transfer legs (+). A reversal flips the sign of both branches.
