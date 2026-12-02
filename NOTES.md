@@ -1,0 +1,10 @@
+- Solved: bad bulk rows (per-row results), duplicates (tenant-scoped external_id), as-of balances, who/when audit, append-only reversals, support-limited lookup. Prioritized money correctness and isolation over feature count.
+- Money: decimal strings -> integer minor units (USD/EUR/GBP/INR 2dp, JPY 0dp); no floats, no rounding, per-currency totals only; no FX; negative balances allowed (no overdraft rule given).
+- Isolation: API key -> server-side tenant/actor/role; every query filters tenant_id; composite PK/FKs include tenant_id; cross-tenant lookups look like 404/"Client not found".
+- Retries: each row commits in its own BEGIN IMMEDIATE transaction + UNIQUE(tenant_id, external_id); same fields => duplicate, changed fields => conflict. A failed response can follow partial commits; resending the same batch is safe.
+- History: balances derive from immutable events (transfer = one row, two signed legs); effective-date view includes late entries; "as known on date X" would need a recorded_at cutoff (not built).
+- Corrections: reversal copies the original, one per event (DB-unique), no reversal of reversal; triggers block UPDATE/DELETE. Reversal + replacement are two calls, not atomic. SQLite owner can still tamper; no external tamper-proof log.
+- Risks: demo keys are public (127.0.0.1 only); no key rotation/expiry; app takes config only via create_app() (no env-based prod config); offset paging is not a stable snapshot.
+- At 100x: SQLite single writer + per-row commits serialize ingestion; balances re-sum full history per request; 64-bit SUM limit fails loudly (500).
+- Next: PostgreSQL with per-row savepoints, monthly snapshot tables invalidated by late entries, keyset pagination, request/denied-access audit log.
+- Skipped: monthly summary endpoint (chose docs/review first), suspicious/large-amount flags, rate limiting, CSV export, payment execution, full double-entry accounting.
