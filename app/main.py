@@ -7,6 +7,7 @@ from fastapi import Body, Depends, FastAPI, HTTPException, Path, Query, Request,
 from fastapi.responses import JSONResponse
 
 from app import db, ledger
+from app.export import render_csv
 from app.ratelimit import TenantRateLimiter
 from app.auth import READER, SUPPORT, WRITER, Principal, require_role
 from app.schemas import (REF_PATTERN, BulkRequest, ClientCreate, ReversalRequest, RowError,
@@ -36,6 +37,7 @@ def create_app(db_path: str, principals: dict, busy_timeout_ms: int = 5000,
     app.state.db_path = db_path
     app.state.principals = principals
     app.state.rate_limiter = TenantRateLimiter(rate_limit_per_minute) if rate_limit_per_minute else None
+    app.state.export_max_rows = 10_000  # bounds memory per CSV export
 
     def get_conn():
         conn = db.connect(db_path, busy_timeout_ms)
@@ -144,6 +146,35 @@ def create_app(db_path: str, principals: dict, busy_timeout_ms: int = 5000,
         summary = ledger.monthly_summary(conn, principal.tenant_id, client_ref,
                                          first_day.isoformat(), last_day.isoformat())
         return {"client_ref": client_ref, "month": month, "summary": summary}
+
+    @app.get("/clients/{client_ref}/export", response_class=Response,
+             responses={200: {"content": {"text/csv": {}}}})
+    def export_csv(
+        client_ref: str = RefPath,
+        from_date: str | None = Query(default=None, description="YYYY-MM-DD inclusive; default: all history"),
+        to_date: str | None = Query(default=None, description="YYYY-MM-DD inclusive; default: today (UTC)"),
+        principal: Principal = Depends(require_role(WRITER, READER)),
+        conn: sqlite3.Connection = Depends(get_conn),
+    ):
+        """CSV of the client's signed postings, oldest first. Capped; narrow the dates if too large."""
+        today = datetime.now(timezone.utc).date()
+        try:
+            start = parse_past_date(from_date, today).isoformat() if from_date else ledger.MIN_DATE
+            end = parse_past_date(to_date, today).isoformat() if to_date else today.isoformat()
+        except RowError as err:
+            raise HTTPException(status_code=422, detail=err.message) from None
+        if start > end:
+            raise HTTPException(status_code=422, detail="from_date must not be after to_date")
+        require_client(conn, principal, client_ref)
+        max_rows = app.state.export_max_rows
+        rows = ledger.export_rows(conn, principal.tenant_id, client_ref, start, end, max_rows)
+        if len(rows) > max_rows:
+            raise HTTPException(status_code=422, detail=f"More than {max_rows} rows; narrow the date range")
+        return Response(
+            content=render_csv(rows),
+            media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="{client_ref}-transactions.csv"'},
+        )
 
     @app.get("/flags/large-amounts")
     def get_large_amount_flags(

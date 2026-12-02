@@ -181,6 +181,16 @@ def history(conn, tenant_id: str, client_ref: str, limit: int, offset: int) -> l
     return [{**dict(r), "flags": flags_for(abs(r["delta_minor"]), r["currency"])} for r in rows]
 
 
+def export_rows(conn, tenant_id: str, client_ref: str, from_date: str, to_date: str, max_rows: int) -> list[dict]:
+    """Oldest first. Fetches max_rows + 1 so the caller can tell the export was too large."""
+    rows = conn.execute(
+        f"SELECT {EVENT_COLUMNS}, delta_minor FROM ({POSTINGS_SQL}) ORDER BY effective_date, id LIMIT :limit",
+        {"tenant": tenant_id, "client": client_ref, "from_date": from_date, "to_date": to_date,
+         "limit": max_rows + 1},
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def monthly_summary(conn, tenant_id: str, client_ref: str, first_day: str, last_day: str) -> list[dict]:
     """Correction-adjusted activity per currency, aggregated in SQL on the indexed date range
     (no strftime on the column, no loading the ledger into Python). A reversal reduces the
