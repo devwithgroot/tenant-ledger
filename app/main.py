@@ -141,6 +141,18 @@ def create_app(db_path: str, principals: dict, busy_timeout_ms: int = 5000) -> F
                                          first_day.isoformat(), last_day.isoformat())
         return {"client_ref": client_ref, "month": month, "summary": summary}
 
+    @app.get("/flags/large-amounts")
+    def get_large_amount_flags(
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        principal: Principal = Depends(require_role(WRITER, READER)),
+        conn: sqlite3.Connection = Depends(get_conn),
+    ):
+        """Review queue of unusually large events in your firm. Flags do not block recording."""
+        thresholds = [{"currency": c, "threshold_minor": t} for c, t in sorted(ledger.LARGE_AMOUNT_MINOR.items())]
+        items = ledger.large_amount_events(conn, principal.tenant_id, limit, offset)
+        return {"thresholds": thresholds, "limit": limit, "offset": offset, "items": items}
+
     @app.post("/transactions/bulk")
     def bulk_ingest(
         body: BulkRequest = Body(openapi_examples=BULK_EXAMPLE),
@@ -159,6 +171,8 @@ def create_app(db_path: str, principals: dict, busy_timeout_ms: int = 5000) -> F
                 result["external_id"] = usable_external_id(raw)
             else:
                 result = {"external_id": row["external_id"], **ledger.record_event(conn, principal, row)}
+                if result["status"] in ("created", "duplicate"):
+                    result["flags"] = ledger.flags_for(row["amount_minor"], row["currency"])
             results.append({"index": index, **result})
 
         counts = Counter(r["status"] for r in results)

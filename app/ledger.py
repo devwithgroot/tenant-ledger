@@ -13,6 +13,31 @@ CANONICAL_FIELDS = (
 )
 
 
+# "Unusually large" review thresholds in minor units (100,000 USD/EUR/GBP, 10,000,000 INR,
+# 15,000,000 JPY). Flags are informational: this is a recording system, so a large but valid
+# custodian-reported movement is still recorded. Flags are derived, never stored, so they cannot drift.
+LARGE_AMOUNT_MINOR = {"USD": 10_000_000, "EUR": 10_000_000, "GBP": 10_000_000,
+                      "INR": 1_000_000_000, "JPY": 15_000_000}
+
+
+def flags_for(amount_minor: int, currency: str) -> list[str]:
+    return ["large_amount"] if amount_minor >= LARGE_AMOUNT_MINOR[currency] else []
+
+
+def large_amount_events(conn, tenant_id: str, limit: int, offset: int) -> list[dict]:
+    """Tenant-wide review queue of large events (including reversals of them), newest recorded first.
+    Conditions are built from the constant table above, never from request data."""
+    conditions = " OR ".join("(currency = ? AND amount_minor >= ?)" for _ in LARGE_AMOUNT_MINOR)
+    thresholds = [value for item in LARGE_AMOUNT_MINOR.items() for value in item]
+    rows = conn.execute(
+        "SELECT id, external_id, client_ref, destination_client_ref, kind, amount_minor, currency, "
+        "effective_date, recorded_at, actor_id, reversal_of FROM ledger_events "
+        f"WHERE tenant_id = ? AND ({conditions}) ORDER BY recorded_at DESC, id DESC LIMIT ? OFFSET ?",
+        [tenant_id, *thresholds, limit, offset],
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
 def client_exists(conn: sqlite3.Connection, tenant_id: str, client_ref: str) -> bool:
     return conn.execute(
         "SELECT 1 FROM clients WHERE tenant_id = ? AND client_ref = ?", (tenant_id, client_ref)
@@ -153,7 +178,7 @@ def history(conn, tenant_id: str, client_ref: str, limit: int, offset: int) -> l
         {"tenant": tenant_id, "client": client_ref, "from_date": MIN_DATE, "to_date": MAX_DATE,
          "limit": limit, "offset": offset},
     ).fetchall()
-    return [dict(r) for r in rows]
+    return [{**dict(r), "flags": flags_for(abs(r["delta_minor"]), r["currency"])} for r in rows]
 
 
 def monthly_summary(conn, tenant_id: str, client_ref: str, first_day: str, last_day: str) -> list[dict]:
